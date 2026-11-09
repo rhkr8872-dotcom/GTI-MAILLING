@@ -1,13 +1,15 @@
 name: GTI Daily Mail
-
 on:
   schedule:
-    # UTC 20:10 = KST 05:10 (next day)
-    - cron: "10 20 * * *"
+    # KST 05:17 예약
+    # GitHub 지연을 감안하여 오전 8시 이전 완료 목표
+    - cron: "17 5 * * *"
+      timezone: "Asia/Seoul"
+
   workflow_dispatch:
     inputs:
       send_email:
-        description: "Send the GTI email"
+        description: "실제 메일 발송"
         required: true
         default: false
         type: boolean
