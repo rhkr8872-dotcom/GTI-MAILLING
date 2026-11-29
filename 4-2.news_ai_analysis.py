@@ -12,8 +12,9 @@ from __future__ import annotations
 import os, re, json, time, html as html_lib
 from difflib import SequenceMatcher
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
+from gti_resume_guard import single_instance, cached_request
 import pandas as pd
 from gti_action_queue_contract import apply_action_queue_contract
 import requests
@@ -43,8 +44,19 @@ MAPPING_MASTER_CSV = BASE_DIR / "gti_samsung_customs_mapping.csv"
 
 MAX_AGE_HOURS = int(os.getenv("GTI_STEP4_NEWS_MAX_AGE_HOURS", "24"))
 INPUT_FILE_MAX_AGE_HOURS = float(os.getenv("GTI_STEP4_INPUT_FILE_MAX_AGE_HOURS", "8"))
-TARGET_MAX = int(os.getenv("GTI_STEP4_NEWS_TARGET_MAX", "0"))  # 0 = quality-based, no fixed count
-AI_REVIEW_MAX = int(os.getenv("GTI_STEP4_AI_REVIEW_MAX", "120"))
+def positive_env_int(name: str, default: int) -> int:
+    """Return a strictly positive limit; zero/negative never means unlimited."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return value if value > 0 else default
+
+
+TARGET_MAX = positive_env_int("GTI_STEP4_NEWS_TARGET_MAX", 30)
+AI_CALL_MAX = positive_env_int("GTI_STEP4_NEWS_AI_CALL_MAX", 30)
+AI_DAILY_TOTAL_MAX = positive_env_int("GTI_STEP4_AI_DAILY_TOTAL_MAX", 50)
+AI_REVIEW_MAX = min(positive_env_int("GTI_STEP4_AI_REVIEW_MAX", 30), AI_CALL_MAX)
 REPORT_TARGET = int(os.getenv("GTI_STEP4_NEWS_REPORT_TARGET", "30"))  # 품질 통과 건수의 상한, 강제 충원 목표가 아님
 WATCH_MIN_RELEVANCE = int(os.getenv("GTI_STEP4_WATCH_MIN_RELEVANCE", "3"))
 AI_TARIFF_QUOTA = int(os.getenv("GTI_STEP4_AI_TARIFF_QUOTA", "60"))
@@ -56,6 +68,28 @@ GEMINI_API_KEY = (
     or os.getenv("GOOGLE_API_KEY", "").strip()
 )
 USE_GEMINI = bool(GEMINI_API_KEY)
+_GEMINI_CALL_COUNT = 0
+AI_CALL_LEDGER = BASE_DIR / "logs" / "gti_gemini_call_ledger.log"
+
+
+def reserve_daily_ai_call(branch: str) -> tuple[bool, str]:
+    """Reserve one KST-dated call before network access; fail closed on ledger errors."""
+    today = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    try:
+        AI_CALL_LEDGER.parent.mkdir(parents=True, exist_ok=True)
+        lines = AI_CALL_LEDGER.read_text(encoding="utf-8").splitlines() if AI_CALL_LEDGER.exists() else []
+        todays = [line for line in lines if line.startswith(today + "\t")]
+        branch_count = sum(1 for line in todays if f"\t{branch}\t" in line)
+        if len(todays) >= AI_DAILY_TOTAL_MAX:
+            return False, f"AI_DAILY_TOTAL_BUDGET_EXHAUSTED:{AI_DAILY_TOTAL_MAX}"
+        if branch_count >= AI_CALL_MAX:
+            return False, f"AI_DAILY_NEWS_BUDGET_EXHAUSTED:{AI_CALL_MAX}"
+        stamp = datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")
+        with AI_CALL_LEDGER.open("a", encoding="utf-8") as handle:
+            handle.write(f"{today}\t{branch}\t{stamp}\n")
+        return True, ""
+    except Exception as exc:
+        return False, f"AI_LEDGER_FAIL_CLOSED:{type(exc).__name__}"
 
 ISSUE_WEIGHT = {
     "EXPORT_CONTROL": 25,
@@ -87,9 +121,14 @@ OUTPUT_COLS = [
     "Article Extract Status", "Article Source Type", "Article Body Evidence",
     "Policy Stage", "Quality Contract",
     "PolicyDeltaFlag", "PolicyDeltaType", "PolicyDeltaReason", "ReportLayer",
+    "CustomsCaseFlag", "CustomsCaseType", "CustomsCaseReason",
+    "DirectCustomsCaseFlag", "PeerPrecedentFlag",
     "OfficialSourceURL", "OfficialSourceStatus", "OfficialSourceCandidate",
     "EvidenceGateFlag", "SamsungTradeGateFlag", "ThreeGateStatus",
     "EventDuplicateCount", "AlternateHeadlines", "AlternateURLs",
+    "EvidenceStatus", "WhatChanged", "PolicyStageDisplay", "EffectiveDate",
+    "AffectedProduct", "AffectedHS", "SamsungImpactPath", "RecommendedAction",
+    "VerificationNeeded", "OfficialURL",
 ]
 
 HARD_SCOPE_EXCLUDE_TITLE_TERMS = [
@@ -190,6 +229,67 @@ def concrete_policy_delta(text: object) -> bool:
         "ministry", "wto", "european union", "eu ",
     ])
     return has_instrument and (has_measure or has_authority)
+
+
+def customs_case_gate(row: pd.Series) -> tuple[str, str, str]:
+    """Preserve Samsung-relevant customs cases even when no policy changed.
+
+    This gate is deliberately separate from PolicyDeltaFlag.  Enforcement,
+    classification and precedent are operational customs intelligence, not a
+    manufactured policy amendment.
+    """
+    text = " ".join(clean(row.get(c)) for c in [
+        "Headline", "Summary", "SummaryAI", "Direct Evidence",
+        "Article Body Evidence", "Issue", "Agency", "Source",
+    ]).lower()
+    samsung_named = bool(re.search(
+        r"삼성전자|삼성sdi|samsung electronics|samsung semiconductor|samsung sdi", text, re.I
+    ))
+    product_scope = bool(re.search(
+        r"반도체|semiconductor|\bchip\b|메모리|스마트폰|휴대폰|display|oled|"
+        r"이차전지|배터리|battery|전자제품|가전|네트워크장비|통신장비|"
+        r"제조설비|반도체장비|냉각장치|센서|전자부품|설비부품", text, re.I
+    ))
+    peer_named = bool(re.search(
+        r"lg전자|엘지전자|lg electronics|sk하이닉스|sk hynix|tsmc|asml|"
+        r"인텔|intel|마이크론|micron|키옥시아|kioxia|애플|apple", text, re.I
+    ))
+    mapped_samsung = (
+        bool(re.search(r"삼성|samsung", clean(row.get("MappedEntity")), re.I))
+        and bool(clean(row.get("MappedProduct")) or clean(row.get("MappedHS")))
+        and bool(clean(row.get("TradeRoute")))
+    )
+    # A product buzzword alone must never create a Samsung Watch case.
+    # Require Samsung, an electronics peer with the actual product, or a
+    # complete Samsung entity/product/route mapping in article-native data.
+    samsung_scope = samsung_named or (peer_named and product_scope) or mapped_samsung
+    if not samsung_scope:
+        return "N", "", ""
+    case_rules = [
+        ("CUSTOMS_ENFORCEMENT", r"관세청|세관|customs|관세당국", r"조사\s*개시|조사\s*착수|세무조사|심사\s*통지|추징\s*통지|적발|단속|불법\s*수출|우회\s*수출|밀수|관세\s*포탈|탈세|추징|압수|enforcement|seizure|evasion|assessment notice|duty demand"),
+        ("HS_CLASSIFICATION_CASE", r"품목분류|세번|hs\s*(?:code|classification)|관세율", r"결정|변경|사전심사|위원회\s*결정|분류\s*결정|classification ruling|advance ruling"),
+        ("CUSTOMS_PRECEDENT", r"조세심판원|대법원|법원|관세법원|심판원|tribunal|court", r"심판|판례|불복|소송|재결|판결|결정|appeal|ruling|judgment|decision"),
+        ("EXPORT_CONTROL_CASE", r"수출통제|전략물자|수출허가|재수출|환적|export control|export license|re-export|transshipment", r"적발|단속|위반|허가\s*거부|수출\s*금지|제재|enforcement|violation|license denial|ban|sanction"),
+    ]
+    for case_type, subject, action in case_rules:
+        if re.search(subject, text, re.I) and re.search(action, text, re.I):
+            # DIRECT means Samsung itself is the named target of the action.
+            # A general tariff affecting a Samsung product family is Watch,
+            # never a direct customs case.
+            samsung_target = samsung_named and bool(re.search(
+                r"삼성(?:전자|sdi)?.{0,80}(조사|추징|과세|적발|단속|판정|거부|제재|"
+                r"investigation|assessment|seizure|ruling|denial|sanction)", text, re.I
+            ))
+            prefix = "DIRECT_" if samsung_target else ("PEER_" if peer_named else "")
+            reason = (
+                "삼성전자를 명시적으로 대상으로 한 관세·수출통제 조치"
+                if samsung_target else
+                "삼성 제품군과 동일·유사한 동종업계 관세 실무 선례"
+                if peer_named else
+                "삼성 제품·설비·부품과 연결되는 관세 실무 사례"
+            )
+            return "Y", prefix + case_type, reason
+    return "N", "", ""
 
 
 OFFICIAL_HOSTS = (
@@ -835,6 +935,10 @@ def policy_coverage_score(row: pd.Series) -> int:
     ]).lower()
     issue = clean(row.get("Issue")).upper()
     score = 0
+    if customs_case_gate(row)[0] == "Y":
+        # Operational cases must reach the AI review pool even though they do
+        # not contain amendment/effective-date vocabulary.
+        score += 70
     if issue in {"AD_CVD", "EXPORT_CONTROL", "ORIGIN_FTA", "HS_CLASSIFICATION", "CBAM_CARBON"}:
         score += 35
     elif issue in {"TARIFF", "CUSTOMS"}:
@@ -862,10 +966,48 @@ def policy_coverage_score(row: pd.Series) -> int:
     return score
 
 
+def broad_recall_candidate(row: pd.Series) -> bool:
+    """GTI-MAILLING recall lane applied before any Gemini request.
+
+    A candidate needs a material customs/trade instrument and an operative
+    government action in source text.  This lane reserves review capacity; it
+    does not mark the row relevant, verified or reportable.
+    """
+    text = " ".join(clean(row.get(c)) for c in [
+        "Headline", "Summary", "Direct Evidence", "Article Body Evidence",
+        "Issue", "Publisher", "Source",
+    ]).lower()
+    material = bool(re.search(
+        r"관세|통관|세관|품목분류|원산지|\bfta\b|자유무역협정|cbam|탄소국경|"
+        r"반덤핑|덤핑방지|상계관세|세이프가드|무역구제|수출통제|전략물자|"
+        r"tariff|customs|classification|rules?\s+of\s+origin|free\s+trade|"
+        r"anti-?dumping|countervailing|safeguard|trade\s+remedy|export\s+control|dual[- ]use",
+        text, re.I,
+    ))
+    operative = bool(re.search(
+        r"시행|발효|개정|제정|공포|고시|부과|철폐|인상|인하|조사\s*개시|"
+        r"예비판정|최종판정|서명|타결|채택|허가\s*요건|통제\s*목록|"
+        r"effective|entered\s+into\s+force|amended|enacted|published|official\s+notice|"
+        r"imposed|eliminated|tariff\s+(?:increase|cut)|investigation\s+initiated|"
+        r"preliminary\s+determination|final\s+determination|signed|concluded|adopted|"
+        r"licen[cs]e\s+requirement|control\s+list",
+        text, re.I,
+    ))
+    noise = bool(re.search(
+        r"주가|실적|매출|전망|칼럼|기고|사설|오피니언|환영|촉구|"
+        r"발효\s*\d+년|시행\s*\d+년|현지\s*생산\s*전략|업무협약|\bmou\b|"
+        r"stock\s+price|earnings|outlook|opinion|welcomes?|urges?|anniversary|"
+        r"local\s+production\s+strategy",
+        text, re.I,
+    ))
+    return material and operative and not noise
+
+
 def build_diverse_review_pool(fresh: pd.DataFrame) -> pd.DataFrame:
-    """Reserve AI capacity by policy family so global measures are not crowded out."""
+    """Union strict coverage and broad recall before Gemini analysis."""
     work = fresh.copy()
     work["PolicyCoverageScore"] = work.apply(policy_coverage_score, axis=1)
+    work["BroadRecallCandidate"] = work.apply(broad_recall_candidate, axis=1)
     selected_indices: list[int] = []
 
     family_quota = max(4, AI_POLICY_COVERAGE_QUOTA // 7)
@@ -880,6 +1022,18 @@ def build_diverse_review_pool(fresh: pd.DataFrame) -> pd.DataFrame:
         for idx in candidates.head(family_quota).index:
             if idx not in selected_indices:
                 selected_indices.append(idx)
+
+    # Reserve part of the same 30-call budget for concrete measures found by
+    # the broader GTI-MAILLING lane.  CUSTOMS NEWS still owns the evidence and
+    # final selection gates after AI; there is no forced inclusion.
+    broad_quota = min(10, max(4, AI_REVIEW_MAX // 3))
+    broad = work[work["BroadRecallCandidate"]].sort_values(
+        ["PolicyCoverageScore", "PreScore", "Date"],
+        ascending=[False, False, False], kind="stable",
+    )
+    for idx in broad.head(broad_quota).index:
+        if idx not in selected_indices:
+            selected_indices.append(idx)
 
     coverage = work.sort_values(
         ["PolicyCoverageScore", "PreScore", "Date"], ascending=[False, False, False], kind="stable"
@@ -902,14 +1056,25 @@ def build_diverse_review_pool(fresh: pd.DataFrame) -> pd.DataFrame:
     ).head(remaining_capacity).index:
         selected_indices.append(idx)
 
-    return work.loc[selected_indices].sort_values(
+    review_pool = work.loc[selected_indices].sort_values(
         ["PolicyCoverageScore", "PreScore", "Date"], ascending=[False, False, False], kind="stable"
     )
+    # The family reservation above may collect more indices than the configured
+    # AI budget.  Never let budget-exhausted rows enter the analysis loop, where
+    # they would otherwise be miscounted as Gemini failures.
+    return review_pool.head(AI_REVIEW_MAX)
 
 
-def gemini_json(prompt: str) -> dict:
+def _gemini_json_uncached(prompt: str) -> dict:
+    global _GEMINI_CALL_COUNT
     if not USE_GEMINI:
         return {}
+    if _GEMINI_CALL_COUNT >= AI_CALL_MAX:
+        return {"_error": f"AI_CALL_BUDGET_EXHAUSTED:{AI_CALL_MAX}"}
+    reserved, reason = reserve_daily_ai_call("NEWS")
+    if not reserved:
+        return {"_error": reason}
+    _GEMINI_CALL_COUNT += 1
     endpoint = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent"
@@ -940,6 +1105,12 @@ def gemini_json(prompt: str) -> dict:
             message = message.replace(GEMINI_API_KEY, "***REDACTED***")
         message = re.sub(r"([?&]key=)[^&\s]+", r"\1***REDACTED***", message, flags=re.I)
         return {"_error": f"{type(exc).__name__}:{message[:180]}"}
+
+
+def gemini_json(prompt: str) -> dict:
+    return cached_request(BASE_DIR, GEMINI_MODEL, prompt,
+                          lambda: _gemini_json_uncached(prompt), log,
+                          GEMINI_API_KEY)
 
 
 def fetch_article_text(url: str) -> tuple[str, str]:
@@ -1418,16 +1589,48 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         selected["Body Verified"].eq("Y")
         & ~selected["_EventOnly"].fillna(False)
     ].copy()
+    # The shared policy contract may reject a case solely because it is not a
+    # policy amendment. Rescue only body-verified, Samsung-scope customs cases;
+    # this is not a generic keyword-based forced fill.
+    case_mask = audit.apply(lambda r: customs_case_gate(r)[0] == "Y", axis=1)
+    protected_cases = audit[
+        case_mask
+        & audit["Body Verified"].eq("Y")
+        & ~audit["_EventOnly"].fillna(False)
+    ].copy()
+    protected_cases["_supplemental_watch"] = True
+    if not protected_cases.empty:
+        existing_keys = set(
+            (selected.get("URL", pd.Series(dtype=str)).fillna("").astype(str) + "|" +
+             selected.get("Headline", pd.Series(dtype=str)).fillna("").astype(str)).tolist()
+        )
+        protected_cases = protected_cases[
+            ~(
+                protected_cases.get("URL", pd.Series("", index=protected_cases.index)).fillna("").astype(str)
+                + "|"
+                + protected_cases.get("Headline", pd.Series("", index=protected_cases.index)).fillna("").astype(str)
+            ).isin(existing_keys)
+        ]
+        selected = pd.concat([selected, protected_cases], axis=0, sort=False)
+        log(f"CUSTOMS CASE RESCUE: {len(protected_cases)}")
     selected = selected.sort_values(
         ["ExecutiveScore", "SelectionScore", "PreScore", "Date"],
         ascending=[False, False, False, False], kind="stable"
     )
-    selected["_supplemental_watch"] = False
+    if "_supplemental_watch" not in selected:
+        selected["_supplemental_watch"] = False
+    selected["_supplemental_watch"] = selected["_supplemental_watch"].fillna(False)
     if not selected.empty:
         delta_values = selected.apply(policy_delta_gate, axis=1)
         selected["PolicyDeltaFlag"] = [x[0] for x in delta_values]
         selected["PolicyDeltaType"] = [x[1] for x in delta_values]
         selected["PolicyDeltaReason"] = [x[2] for x in delta_values]
+        case_values = selected.apply(customs_case_gate, axis=1)
+        selected["CustomsCaseFlag"] = [x[0] for x in case_values]
+        selected["CustomsCaseType"] = [x[1] for x in case_values]
+        selected["CustomsCaseReason"] = [x[2] for x in case_values]
+        selected["DirectCustomsCaseFlag"] = selected["CustomsCaseType"].astype(str).str.startswith("DIRECT_").map({True: "Y", False: "N"})
+        selected["PeerPrecedentFlag"] = selected["CustomsCaseType"].astype(str).str.startswith("PEER_").map({True: "Y", False: "N"})
         official_values = selected.apply(official_source_fields, axis=1)
         selected["OfficialSourceURL"] = [x[0] for x in official_values]
         selected["OfficialSourceStatus"] = [x[1] for x in official_values]
@@ -1487,6 +1690,12 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         # evidence. Samsung mapping controls actionability, not global sensing.
         context_mask = selected["PolicyDeltaFlag"].ne("Y") | selected["EvidenceGateFlag"].ne("Y")
         selected.loc[context_mask, "ReportLayer"] = "REFERENCE"
+        # Non-delta customs cases are intentionally Watch candidates, not
+        # generic Global Context and never fabricated into policy changes.
+        protected_mask = selected["CustomsCaseFlag"].eq("Y")
+        selected.loc[protected_mask, "ReportLayer"] = "SAMSUNG_WATCH"
+        selected.loc[protected_mask, "PolicyDeltaType"] = "CUSTOMS_IMPACT_CASE"
+        selected.loc[protected_mask, "PolicyDeltaReason"] = "정책 개정 외 관세 실무 사례로 별도 보존"
         selected.loc[context_mask, "ExecutiveTier"] = "REFERENCE"
         selected.loc[context_mask, "Top3 Eligible"] = "N"
         selected.loc[context_mask, "Samsung Impact"] = "Watch"
@@ -1561,7 +1770,16 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     selected = selected.drop_duplicates("SemanticEventKey", keep="first")
     cap = TARGET_MAX if TARGET_MAX > 0 else REPORT_TARGET
     if cap > 0:
-        selected = selected.head(cap)
+        # Reserve the cap for qualified customs cases first. Otherwise a
+        # non-policy case appended by the rescue path can be truncated merely
+        # because 30 policy rows were already ahead of it.
+        protected_cap = selected[
+            selected.get("CustomsCaseFlag", pd.Series("N", index=selected.index)).eq("Y")
+        ].copy()
+        regular_cap = selected[
+            ~selected.index.isin(protected_cap.index)
+        ].head(max(0, cap - len(protected_cap)))
+        selected = pd.concat([protected_cap.head(cap), regular_cap], axis=0, sort=False)
     selected_audit_indices = set(selected.index)
     selected = selected.reset_index(drop=True)
 
@@ -1623,6 +1841,11 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             "PolicyDeltaType": clean(r.get("PolicyDeltaType")) or "NO_CURRENT_DELTA",
             "PolicyDeltaReason": clean(r.get("PolicyDeltaReason")),
             "ReportLayer": clean(r.get("ReportLayer")) or "REFERENCE",
+            "CustomsCaseFlag": clean(r.get("CustomsCaseFlag")) or "N",
+            "CustomsCaseType": clean(r.get("CustomsCaseType")),
+            "CustomsCaseReason": clean(r.get("CustomsCaseReason")),
+            "DirectCustomsCaseFlag": clean(r.get("DirectCustomsCaseFlag")) or "N",
+            "PeerPrecedentFlag": clean(r.get("PeerPrecedentFlag")) or "N",
             "OfficialSourceURL": clean(r.get("OfficialSourceURL")),
             "OfficialSourceStatus": clean(r.get("OfficialSourceStatus")) or "NOT_IDENTIFIED",
             "OfficialSourceCandidate": clean(r.get("OfficialSourceCandidate")),
@@ -1632,6 +1855,20 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             "EventDuplicateCount": int(float(r.get("DuplicateCount", 0) or 0)),
             "AlternateHeadlines": clean(r.get("ClusterHeadlines")),
             "AlternateURLs": clean(r.get("AlternateURLs")),
+            "EvidenceStatus": (
+                "VERIFIED" if clean(r.get("EvidenceGateFlag")) == "Y" and clean(r.get("OfficialSourceURL"))
+                else "SUPPORTED" if clean(r.get("Body Verified")) == "Y"
+                else "PENDING"
+            ),
+            "WhatChanged": clean(r.get("SummaryAI")),
+            "PolicyStageDisplay": clean(r.get("Policy Stage")) or clean(r.get("PolicyDeltaType")),
+            "EffectiveDate": clean(r.get("effective_date_hint")) or "확인 필요",
+            "AffectedProduct": clean(r.get("MappedProduct")) or "확인 필요",
+            "AffectedHS": clean(r.get("MappedHS")) or "확인 필요",
+            "SamsungImpactPath": clean(r.get("AnalysisAI")),
+            "RecommendedAction": clean(r.get("ActionAI")),
+            "VerificationNeeded": clean(r.get("Missing Facts")) or "추가 확인 없음",
+            "OfficialURL": clean(r.get("OfficialSourceURL")),
         })
     daily = pd.DataFrame(selected_rows, columns=OUTPUT_COLS)
 
@@ -1678,13 +1915,13 @@ def build() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
                 "법 개정", "고시 개정", "시행", "발효", "부과하기로", "도입", "폐지",
                 "official notice", "entered into force", "effective from",
             ])
-            if enforcement_case and not policy_change:
+            if enforcement_case and not policy_change and customs_case_gate(row)[0] != "Y":
                 return True
             individual_case = any(term in title for term in [
                 "추가 납부 의무", "과거 수입 관세 오류", "벌금 부과", "소송 패소",
                 "세액 추징", "additional payment", "past import tariff error",
             ])
-            if individual_case and not concrete_policy_delta(article_text):
+            if individual_case and not concrete_policy_delta(article_text) and customs_case_gate(row)[0] != "Y":
                 return True
             if ("fta" in title or "자유무역협정" in title) and not any(term in text for term in [
                 "서명", "발효", "타결", "개정", "업그레이드", "upgrade", "협상 개시",
@@ -1853,12 +2090,35 @@ def safe_write(path: Path, df: pd.DataFrame) -> None:
         log(f"FILE LOCKED -> {alt}")
 
 
+@single_instance(BASE_DIR, "4-2")
 def main() -> int:
     log("GTI STEP4-2 NEWS AI v47.3 KST PRIOR-DAY POLICY ENGINE START")
-    log(f"MODEL={GEMINI_MODEL} / Gemini={'Y' if USE_GEMINI else 'N'} / 24h / max={TARGET_MAX}")
+    log(
+        f"MODEL={GEMINI_MODEL} / Gemini={'Y' if USE_GEMINI else 'N'} / 24h / "
+        f"report_max={TARGET_MAX} / ai_review_max={AI_REVIEW_MAX} / ai_call_max={AI_CALL_MAX}"
+    )
     daily, audit, excluded = build()
     before_contract = len(daily)
+    pre_contract_daily = daily.copy()
     daily, contract_rejected = apply_quality_contract(daily, include_reference=True)
+    # Final shared contract still assumes every visible row is a policy event.
+    # Re-attach only the explicitly qualified operational customs cases.
+    if not pre_contract_daily.empty:
+        protected_final = pre_contract_daily[
+            pre_contract_daily.get("CustomsCaseFlag", pd.Series("N", index=pre_contract_daily.index))
+            .fillna("N").astype(str).str.upper().eq("Y")
+        ].copy()
+        if not protected_final.empty:
+            existing = set(daily.get("URL", pd.Series(dtype=str)).fillna("").astype(str) + "|" + daily.get("Headline", pd.Series(dtype=str)).fillna("").astype(str))
+            keys = protected_final.get("URL", pd.Series("", index=protected_final.index)).fillna("").astype(str) + "|" + protected_final.get("Headline", pd.Series("", index=protected_final.index)).fillna("").astype(str)
+            protected_final = protected_final[~keys.isin(existing)]
+            daily = pd.concat([daily, protected_final], ignore_index=True, sort=False)
+            if not protected_final.empty:
+                log(f"CUSTOMS CASE FINAL CONTRACT RESCUE: {len(protected_final)}")
+            if not contract_rejected.empty:
+                rejected_keys = contract_rejected.get("URL", pd.Series("", index=contract_rejected.index)).fillna("").astype(str) + "|" + contract_rejected.get("Headline", pd.Series("", index=contract_rejected.index)).fillna("").astype(str)
+                protected_keys = set(keys[keys.isin(existing) | keys.notna()].tolist())
+                contract_rejected = contract_rejected[~rejected_keys.isin(protected_keys)].copy()
     if not contract_rejected.empty:
         contract_rejected = contract_rejected.copy()
         contract_rejected["RejectReason"] = "GOLD_CONTRACT:" + contract_rejected["ContractReason"].astype(str)

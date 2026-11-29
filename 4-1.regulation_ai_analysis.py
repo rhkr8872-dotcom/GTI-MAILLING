@@ -22,7 +22,11 @@ from datetime import datetime
 from urllib.parse import quote, unquote, urlparse
 
 import pandas as pd
-from gti_report_window import previous_kst_day_mask
+from gti_report_window import previous_kst_day_mask, kst_now
+from gti_regulation_policy_contract import (
+    classify_official_customs_policy,
+    exact_official_document_url,
+)
 
 BASE_DIR = Path(os.getenv("GTI_BASE_DIR", r"C:\Temp"))
 INPUT_FILE = BASE_DIR / "3-1.regulation_article_summary.xlsx"
@@ -58,12 +62,13 @@ TOPIC_RULES = [
     ("CUSTOMS_EDI", ["납세신고 정정", "수입신고 정정", "신고 정정", "전자문서 변경", "전자신고 변경", "5fe", "5fk"]),
     ("FX_TRADE_PAYMENT", ["외국환거래규정", "외국환 신고", "수출입대금", "지급 및 영수", "상계 신고"]),
     ("TARIFF", ["section 301", "301조", "section 232", "232조", "reciprocal tariff", "tariff", "tariffs", "customs duty", "import duty", "관세", "관세율", "추가관세", "상호관세"]),
-    ("CUSTOMS", ["customs", "clearance", "declaration", "통관", "세관", "관세청"]),
+    ("CUSTOMS", ["customs", "clearance", "declaration", "통관", "세관", "관세청", "관세평가", "과세가격", "보세", "보세사", "대외무역법"]),
 ]
 TOPIC_KR = {"EXPORT_CONTROL":"수출통제", "AD_CVD":"반덤핑/상계관세", "CBAM_CARBON":"CBAM", "ORIGIN_FTA":"FTA/원산지", "HS_CLASSIFICATION":"HS/품목분류", "TARIFF":"관세정책", "CUSTOMS":"통관/세관", "CUSTOMS_EDI":"수입신고/전자문서", "FX_TRADE_PAYMENT":"수출입 외국환", "TRADE_GENERAL":"무역일반"}
 
 STRICT_TRADE_REG_TERMS = [
     "관세", "관세율", "관세청", "통관", "세관", "보세", "수입신고", "수출신고",
+    "관세평가", "과세가격", "보세사", "대외무역법",
     "품목분류", "hs code", "hs코드", "원산지", "fta", "자유무역협정", "cepa",
     "anti-dumping", "antidumping", "countervailing", "ad/cvd", "반덤핑", "덤핑방지관세",
     "덤핑사실", "국내산업피해", "산업피해구제", "불공정무역행위", "조사개시결정",
@@ -86,6 +91,7 @@ CONCRETE_TRADE_REG_TERMS = [
     "anti-dumping", "antidumping", "countervailing", "ad/cvd", "tariff", "customs duty",
     "import duty", "rules of origin", "hs code", "classification",
     "수입", "수출", "원산지", "관세", "반덤핑", "상계관세", "무역구제", "세이프가드",
+    "관세평가", "과세가격", "보세", "보세사", "대외무역법",
     "외국환거래규정", "수출입대금", "납세신고 정정", "수입신고 정정", "전자문서 변경", "5fe", "5fk",
 ]
 
@@ -169,6 +175,8 @@ REGULATION_HARD_NOISE_TERMS = [
 ]
 
 def is_official_trade_policy_candidate(row: pd.Series) -> bool:
+    if classify_official_customs_policy(row).protected:
+        return True
     if clean(row.get("OfficialPolicyFlag", "")).upper() == "Y":
         return True
     headline = clean(row.get("Headline", row.get("title", ""))).lower()
@@ -189,6 +197,13 @@ for _quality_col in [
     "RegulationMappingType", "MappingStatus", "RequiredMappingKeys", "EntityDirectFlag",
     "SamsungRelevanceScore", "CustomsTradePolicyScore", "DirectImpactScore", "WeightedScore",
     "DecisionStatus", "PriorityEligible", "Policy Stage", "BillNo", "DocumentIdentity", "EventKey",
+    "OriginalDateStatus", "DateSource", "CustomsOperationalWatchFlag",
+    "EvidenceStatus", "WhatChanged", "PolicyStageDisplay", "EffectiveDate",
+    "AffectedProduct", "AffectedHS", "SamsungImpactPath", "RecommendedAction",
+    "VerificationNeeded", "OfficialURL", "ProtectedCustomsPolicyFlag",
+    "ProtectedCustomsPolicyReason", "ProtectedCustomsPolicyTopic",
+    "OfficialPolicyCandidateFlag", "CandidateAccountingKey", "FirstDetectedAt", "ProtectedBackfillFlag",
+    "LateDetectedFlag", "LateDetectionReason",
 ]:
     if _quality_col not in OUTPUT_COLS:
         OUTPUT_COLS.append(_quality_col)
@@ -855,6 +870,7 @@ def score_row(row):
     unipass_notice_force = is_unipass_notice_candidate(row)
     indirect_tax_law_force = is_indirect_customs_tax_law(row, text) and not policy_briefing_news
     official_trade_policy_force = is_official_trade_policy_candidate(row)
+    policy_contract = classify_official_customs_policy(row)
     forced_customs_trade_regulation = unipass_notice_force or indirect_tax_law_force or official_trade_policy_force
     strict_trade_signal = has_strict_trade_reg_signal(text, row) or metadata_trade_signal or forced_customs_trade_regulation
     old_ad_cvd_review = is_old_ad_cvd_review(topic, text, age_days)
@@ -1000,7 +1016,30 @@ def score_row(row):
     effective_hint = clean(row.get("effective_date_hint", ""))
     if not any(x in " ".join([clean(row.get("article_body", "")), clean(row.get("regulation_fallback_body", "")), clean(analysis.get("Evidence", ""))]).lower() for x in ["시행", "적용", "발효", "effective", "takes effect", "enters into force"]):
         effective_hint = "본문에서 확인 불가"
-    return {"selected": selected, "RejectReason": "; ".join(rejects), "Issue": issue, "topic": topic, "score": score, "Risk": risk, "URL": url, "Headline": headline, "Date": clean(date_val), "Country": clean(row.get("Country", row.get("country", ""))), "Agency": clean(row.get("Agency", row.get("agency", ""))), "Source": clean(row.get("Source", row.get("source", ""))), "Summary": analysis.get("Summary", ""), "AI Analysis": analysis.get("AI Analysis", ""), "Action Plan": analysis.get("Action Plan", action), "Owner": owner, "KeywordMatches": "; ".join(keyword_hits[:12]), "tariff_rate_hint": extract_tariff_rate(text), "effective_date_hint": effective_hint or "본문에서 확인 불가", "hs_hint": hs_value or "본문에서 확인 불가", "article_extract_status": analysis.get("article_extract_status", ""), "Samsung Impact": ai_impact, "Top3 Eligible": top3, "PriorityEligible": top3, "DecisionStatus": decision_status, "Policy Stage": policy_stage, "BillNo": bill_no, "DocumentIdentity": document_identity, "EventKey": source_event_key, "Body Verified": analysis.get("Body Verified", "N"), "Change Type": analysis.get("Change Type", "기타"), "Evidence": analysis.get("Evidence", ""), "Missing Facts": analysis.get("Missing Facts", ""), "RegulationMappingType": mapping_type, "MappingStatus": mapping_status, "RequiredMappingKeys": clean(row.get("RequiredMappingKeys", "")), "EntityDirectFlag": "Y" if mapping_type == "ENTITY_DIRECT" else "N", "SamsungRelevanceScore": samsung_relevance, "CustomsTradePolicyScore": policy_score, "DirectImpactScore": direct_score, "WeightedScore": weighted_score}
+    output = {"selected": selected, "RejectReason": "; ".join(rejects), "Issue": issue, "topic": topic, "score": score, "Risk": risk, "URL": url, "Headline": headline, "Date": clean(date_val), "Country": clean(row.get("Country", row.get("country", ""))), "Agency": clean(row.get("Agency", row.get("agency", ""))), "Source": clean(row.get("Source", row.get("source", ""))), "Summary": analysis.get("Summary", ""), "AI Analysis": analysis.get("AI Analysis", ""), "Action Plan": analysis.get("Action Plan", action), "Owner": owner, "KeywordMatches": "; ".join(keyword_hits[:12]), "tariff_rate_hint": extract_tariff_rate(text), "effective_date_hint": effective_hint or "본문에서 확인 불가", "hs_hint": hs_value or "본문에서 확인 불가", "article_extract_status": analysis.get("article_extract_status", ""), "Samsung Impact": ai_impact, "Top3 Eligible": top3, "PriorityEligible": top3, "DecisionStatus": decision_status, "Policy Stage": policy_stage, "BillNo": bill_no, "DocumentIdentity": document_identity, "EventKey": source_event_key, "Body Verified": analysis.get("Body Verified", "N"), "Change Type": analysis.get("Change Type", "기타"), "Evidence": analysis.get("Evidence", ""), "Missing Facts": analysis.get("Missing Facts", ""), "RegulationMappingType": mapping_type, "MappingStatus": mapping_status, "RequiredMappingKeys": clean(row.get("RequiredMappingKeys", "")), "EntityDirectFlag": "Y" if mapping_type == "ENTITY_DIRECT" else "N", "SamsungRelevanceScore": samsung_relevance, "CustomsTradePolicyScore": policy_score, "DirectImpactScore": direct_score, "WeightedScore": weighted_score}
+    output.update({
+        "OfficialPolicyCandidateFlag": clean(row.get("OfficialPolicyCandidateFlag", "N")) or "N",
+        "CandidateAccountingKey": clean(row.get("CandidateAccountingKey", "")),
+        "FirstDetectedAt": clean(row.get("FirstDetectedAt", "")),
+        "ProtectedBackfillFlag": clean(row.get("ProtectedBackfillFlag", "N")) or "N",
+    })
+    if policy_contract.protected:
+        output.update({
+            "ProtectedCustomsPolicyFlag": "Y",
+            "ProtectedCustomsPolicyReason": policy_contract.reason,
+            "ProtectedCustomsPolicyTopic": policy_contract.topic,
+            "SamsungImpactPath": policy_contract.samsung_impact_path,
+            "RecommendedAction": policy_contract.recommended_action,
+            "VerificationNeeded": policy_contract.verification_needed,
+            "OfficialURL": url if exact_official_document_url(url) else "",
+        })
+        # A parser failure may not erase a new official customs policy.  It
+        # remains a visible verification item, never a fabricated Direct item.
+        output["selected"] = True
+        output["Samsung Impact"] = "Watch"
+        if output["Body Verified"] != "Y":
+            output["DecisionStatus"] = "Verification Pending"
+    return output
 
 def read_input():
     input_path = INPUT_FILE if INPUT_FILE.exists() else FALLBACK_INPUT_FILE
@@ -1025,6 +1064,48 @@ def strict_24h(df):
     keep, published, start, end = previous_kst_day_mask(out.get("Date"))
     fresh = out.loc[keep].copy()
     stale = out.loc[~keep].copy()
+    # STEP3-1 article input contains only newly discovered identities.  Use the
+    # detection timestamp for reporting eligibility and never discard a row
+    # already protected by STEP3-1 merely because its legal publication or
+    # effective date lies outside the daily window.
+    if not stale.empty:
+        detected_col = next((c for c in (
+            "FirstDetectedAt", "FirstDetected", "CollectedAt", "collected_at",
+            "CrawledAt", "DetectedAt"
+        ) if c in stale.columns), None)
+        detected_in_window = pd.Series(False, index=stale.index)
+        if detected_col:
+            detected_in_window, _, _, _ = previous_kst_day_mask(stale[detected_col])
+            detected_in_window = pd.Series(detected_in_window, index=stale.index)
+        original_dates = pd.to_datetime(stale.get("Date"), errors="coerce")
+        now_naive = pd.Timestamp(kst_now()).tz_localize(None)
+        age_days = (now_naive - original_dates).dt.total_seconds().div(86400)
+        protected_contract = stale.apply(
+            lambda r: classify_official_customs_policy(r).protected, axis=1
+        )
+        upstream_protected = stale.get(
+            "ProtectedCustomsPolicyFlag", pd.Series("N", index=stale.index)
+        ).astype(str).str.strip().str.upper().isin({"Y", "YES", "TRUE", "1"})
+        candidate_flag = stale.get(
+            "OfficialPolicyCandidateFlag", pd.Series("N", index=stale.index)
+        ).astype(str).str.strip().str.upper().isin({"Y", "YES", "TRUE", "1"})
+        analysis_required = candidate_flag | (
+            protected_contract & (
+                upstream_protected | detected_in_window |
+                age_days.between(0, 30, inclusive="both")
+            )
+        )
+        late = stale.loc[analysis_required].copy()
+        if not late.empty:
+            late["LateDetectedFlag"] = "Y"
+            late["LateDetectionReason"] = "STEP1 공식 정책 후보 분석: 게시·시행일과 별개로 STEP4에서 관련성 판정 및 회계 처리"
+            fresh = pd.concat([fresh, late], ignore_index=True, sort=False)
+            stale = stale.loc[~analysis_required].copy()
+            log(
+                "LATE-DETECTED OFFICIAL POLICY ANALYSIS RESCUE: "
+                f"{len(late)} / candidates={int(candidate_flag.sum())} / "
+                f"protected={int(protected_contract.sum())}"
+            )
     log(
         f"KST PRIOR-DAY REGULATION GUARD: {len(out)} -> {len(fresh)} / "
         f"removed={len(stale)} / window={start} <= Date < {end}"
@@ -1076,9 +1157,30 @@ def to_output(df, content_type="Regulation"):
             "Top3 Eligible": r.get("Top3 Eligible", "N"), "Body Verified": r.get("Body Verified", "N"), "Change Type": r.get("Change Type", "기타"), "Evidence": r.get("Evidence", ""), "Missing Facts": r.get("Missing Facts", ""),
             "PriorityEligible": r.get("PriorityEligible", r.get("Top3 Eligible", "N")), "DecisionStatus": r.get("DecisionStatus", "Monitoring"), "Policy Stage": r.get("Policy Stage", ""),
             "BillNo": r.get("BillNo", ""), "DocumentIdentity": r.get("DocumentIdentity", ""), "EventKey": r.get("EventKey", ""),
+            "OriginalDateStatus": r.get("OriginalDateStatus", ""), "DateSource": r.get("date_source", r.get("DateSource", "")),
+            "CustomsOperationalWatchFlag": r.get("CustomsOperationalWatchFlag", "N"),
             "RegulationMappingType": r.get("RegulationMappingType", ""), "MappingStatus": r.get("MappingStatus", ""), "RequiredMappingKeys": r.get("RequiredMappingKeys", ""), "EntityDirectFlag": r.get("EntityDirectFlag", "N"),
             "SamsungRelevanceScore": r.get("SamsungRelevanceScore", 0), "CustomsTradePolicyScore": r.get("CustomsTradePolicyScore", 0), "DirectImpactScore": r.get("DirectImpactScore", 0), "WeightedScore": r.get("WeightedScore", 0),
-            "RejectReason": r.get("RejectReason", ""), "KeywordMatches": r.get("KeywordMatches", ""), "effective_date_hint": r.get("effective_date_hint", "본문에서 확인 불가"), "hs_hint": r.get("hs_hint", "본문에서 확인 불가"), "tariff_rate_hint": r.get("tariff_rate_hint", "본문에서 확인 불가")
+            "RejectReason": r.get("RejectReason", ""), "KeywordMatches": r.get("KeywordMatches", ""), "effective_date_hint": r.get("effective_date_hint", "본문에서 확인 불가"), "hs_hint": r.get("hs_hint", "본문에서 확인 불가"), "tariff_rate_hint": r.get("tariff_rate_hint", "본문에서 확인 불가"),
+            "EvidenceStatus": "VERIFIED" if clean(r.get("Body Verified")) == "Y" and clean(r.get("Evidence")) else ("SUPPORTED" if clean(r.get("Body Verified")) == "Y" else "PENDING"),
+            "WhatChanged": clean(r.get("Summary")),
+            "PolicyStageDisplay": clean(r.get("Policy Stage")) or clean(r.get("Change Type")),
+            "EffectiveDate": clean(r.get("effective_date_hint")) or "확인 필요",
+            "AffectedProduct": "확인 필요",
+            "AffectedHS": clean(r.get("hs_hint")) or "확인 필요",
+            "SamsungImpactPath": clean(r.get("SamsungImpactPath")) or clean(r.get("AI Analysis")),
+            "RecommendedAction": clean(r.get("RecommendedAction")) or clean(r.get("Action Plan")),
+            "VerificationNeeded": clean(r.get("VerificationNeeded")) or clean(r.get("Missing Facts")) or "추가 확인 없음",
+            "OfficialURL": clean(r.get("OfficialURL")) or (clean(r.get("URL")) if exact_official_document_url(r.get("URL")) else ""),
+            "ProtectedCustomsPolicyFlag": r.get("ProtectedCustomsPolicyFlag", "N"),
+            "ProtectedCustomsPolicyReason": r.get("ProtectedCustomsPolicyReason", ""),
+            "ProtectedCustomsPolicyTopic": r.get("ProtectedCustomsPolicyTopic", ""),
+            "OfficialPolicyCandidateFlag": r.get("OfficialPolicyCandidateFlag", "N"),
+            "CandidateAccountingKey": r.get("CandidateAccountingKey", ""),
+            "FirstDetectedAt": r.get("FirstDetectedAt", ""),
+            "ProtectedBackfillFlag": r.get("ProtectedBackfillFlag", "N"),
+            "LateDetectedFlag": r.get("LateDetectedFlag", "N"),
+            "LateDetectionReason": r.get("LateDetectionReason", ""),
         })
     return pd.DataFrame(rows, columns=OUTPUT_COLS)
 
@@ -1788,7 +1890,7 @@ def _gti_step4_extractor_log_once():
 # ======================================================================
 
 def main():
-    print("GTI STEP4-1 REGULATION AI v8.8 KST PRIOR-DAY START")
+    print("GTI STEP4-1 REGULATION AI v9.0 CANDIDATE-ANALYSIS MATERIAL-PROTECTION START")
     print(f"[MODEL] {GEMINI_MODEL}")
     _gti_step4_gemini_log_once()
     _gti_step4_extractor_log_once()
@@ -1798,6 +1900,18 @@ def main():
     df=read_input()
     df, stale_input = strict_24h(df)
     selected, excluded_raw, audit_raw=build(df)
+    practical_watch_pattern = re.compile(
+        r"수입\s*기계(?:류)?|부분품|부속품|규격\s*확인|위탁가공|관세\s*환급|"
+        r"품목분류|검사\s*예규|납세신고\s*정정|전자문서\s*변경|5FE|5FK",
+        re.I,
+    )
+    if not selected.empty:
+        selected["CustomsOperationalWatchFlag"] = selected.apply(
+            lambda r: "Y" if practical_watch_pattern.search(
+                " ".join(clean(r.get(c, "")) for c in ["Headline", "Summary", "Evidence"])
+            ) else "N",
+            axis=1,
+        )
     daily=to_output(selected)
     excluded=to_output(excluded_raw)
     if not stale_input.empty:

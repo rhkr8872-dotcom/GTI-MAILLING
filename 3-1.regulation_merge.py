@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 from datetime import datetime
@@ -12,13 +13,16 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunpa
 import pandas as pd
 
 from gti_report_window import kst_now
+from gti_regulation_policy_contract import classify_official_customs_policy
 
 BASE_DIR = Path(os.getenv('GTI_BASE_DIR', r'C:\Temp'))
 INPUT_FILE = BASE_DIR / '1-1.regulation_raw.xlsx'
+POLICY_CANDIDATE_FILE = BASE_DIR / '1.site_policy_candidates.xlsx'
 KEYWORD_FILE = BASE_DIR / 'keyword.xlsx'
 OUT_SUMMARY = BASE_DIR / '3-1.regulation_summary.xlsx'
 OUT_ARTICLE = BASE_DIR / '3-1.regulation_article_summary.xlsx'
 OUT_CUMULATIVE = BASE_DIR / '3-1.regulation_cumulative.xlsx'
+AI_CUMULATIVE_FILE = BASE_DIR / '4-1.regulation_ai_cumulative.xlsx'
 OUT_EXCLUDED = BASE_DIR / '3-1.regulation_excluded.xlsx'
 OUT_AUDIT = BASE_DIR / '3-1.regulation_audit.xlsx'
 
@@ -210,6 +214,8 @@ def standardize(df: pd.DataFrame) -> pd.DataFrame:
         'Country':['Country','country'],
         'site_type':['site_type','SiteType'],
         'date_status':['date_status','DateStatus'],
+        'date_source':['date_source','DateSource','PublicationDateSource'],
+        'date_confidence':['date_confidence','DateConfidence','PublicationDateConfidence'],
     }
     for target, names in mapping.items():
         c = first_existing(df, names)
@@ -217,6 +223,17 @@ def standardize(df: pd.DataFrame) -> pd.DataFrame:
     out['site_type'] = 'regulation'
     out['Date'] = pd.to_datetime(out['Date'], errors='coerce')
     return out
+
+def candidate_accounting_key(row: pd.Series) -> str:
+    """Stable STEP1 candidate identity carried unchanged through STEP4."""
+    payload = "|".join([
+        clean(row.get('URL', row.get('url', ''))).lower(),
+        re.sub(r'[^0-9a-z가-힣]+', '', clean(
+            row.get('Headline', row.get('title', ''))
+        ).lower()),
+        clean(row.get('Agency', row.get('agency', ''))).lower(),
+    ])
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:24]
 
 def load_keywords() -> list[str]:
     if not KEYWORD_FILE.exists():
@@ -709,7 +726,10 @@ def cumulative_row_is_valid(row: pd.Series, keywords: list[str]) -> tuple[bool, 
     ai_rel = clean(row.get('AIRelevant', '')).upper() == 'Y'
     selection_rule = clean(row.get('SelectionRule', '')).upper()
     ai_confirmed = ai_rel or selection_rule == 'AI_CUSTOMS_YES'
+    policy_contract = classify_official_customs_policy(row)
 
+    if policy_contract.protected:
+        return True, 'PROTECTED_OFFICIAL_CUSTOMS_POLICY'
     if noise:
         return False, 'NOISE'
     if negative_guard:
@@ -818,17 +838,50 @@ def safe_write(path: Path, df: pd.DataFrame):
         print(f'[WARN] locked: {path.name} -> {alt.name}')
 
 def main():
-    print('GTI v6.2 STEP3-1 KST-ZERO-ROW-SAFE IDENTITY START')
+    print('GTI v6.4.4 STEP3-1 EXACT-STEP4-CANDIDATE-KEY START')
     if not INPUT_FILE.exists():
         raise FileNotFoundError(INPUT_FILE)
 
-    raw = standardize(pd.read_excel(INPUT_FILE)).dropna(how='all')
+    raw_main = standardize(pd.read_excel(INPUT_FILE)).dropna(how='all')
+    raw_main['OfficialPolicyCandidateFlag'] = 'N'
+    raw_main['CandidateAccountingKey'] = ''
+    frames = []
+    if POLICY_CANDIDATE_FILE.exists():
+        try:
+            policy_candidates = standardize(
+                pd.read_excel(POLICY_CANDIDATE_FILE)
+            ).dropna(how='all')
+            policy_candidates['OfficialPolicyCandidateFlag'] = 'Y'
+            policy_candidates['CandidateAccountingKey'] = policy_candidates.apply(
+                candidate_accounting_key, axis=1
+            )
+            frames.append(policy_candidates)
+            print(f'[STEP3-1] official policy candidates merged first: {len(policy_candidates)}')
+        except Exception as exc:
+            raise RuntimeError(f'official policy candidate input unreadable: {exc}') from exc
+    frames.append(raw_main)
+    # Candidate rows come first so URL/title dedup retains their explicit
+    # provenance and forces them through the regulation analysis contract.
+    raw = pd.concat(frames, ignore_index=True, sort=False)
     raw = raw[raw['Headline'].astype(str).str.strip().ne('') & raw['URL'].astype(str).str.strip().ne('')].copy()
     raw['_url'] = raw['URL'].map(norm_url)
     raw['_title'] = raw['Headline'].map(norm_title)
     raw['BillNo'] = raw['URL'].map(national_assembly_bill_no)
     raw['DocumentIdentity'] = raw.apply(document_identity, axis=1)
     raw['_row_order'] = range(len(raw))
+    law_source = (
+        raw['URL'].fillna('').astype(str).str.contains('law.go.kr', case=False, regex=False)
+        | raw['Source'].fillna('').astype(str).str.contains('law.go.kr', case=False, regex=False)
+    )
+    law_decision = raw['URL'].fillna('').astype(str).str.contains(
+        r'alldeccsc|deccinfo|행정심판', case=False, regex=True
+    )
+    legal_date = raw['date_confidence'].fillna('').astype(str).str.upper().eq('LEGAL_DATE')
+    untrusted_law_date = law_source & ~law_decision & ~legal_date
+    if untrusted_law_date.any():
+        raw.loc[untrusted_law_date, 'Date'] = pd.NaT
+        raw.loc[untrusted_law_date, 'date_status'] = 'unverified_query_or_update_date'
+        raw.loc[untrusted_law_date, 'date_source'] = '원문 게시일 확인 필요'
     bill_rows = raw[raw['BillNo'].ne('')].drop_duplicates('DocumentIdentity', keep='first')
     other_rows = raw[raw['BillNo'].eq('')].drop_duplicates(subset=['_url'], keep='first')
     other_rows = other_rows.drop_duplicates(subset=['_title','Agency'], keep='first')
@@ -841,6 +894,8 @@ def main():
     for _, row in raw.iterrows():
         r = row.copy()
         title = clean(r['Headline'])
+        policy_contract = classify_official_customs_policy(r)
+        official_candidate = clean(r.get('OfficialPolicyCandidateFlag')).upper() == 'Y'
         hits = keyword_hits_effective(title, keywords)
         keyword_rel = bool(hits)
         strong_rel, strong_hits = strong_customs_rule(title)
@@ -869,12 +924,20 @@ def main():
             (strong_rel and not negative_guard)
             or (official_policy and not negative_guard)
             or ((keyword_rel or ai_rel) and not negative_guard)
-        ) and not noise
+            or policy_contract.protected
+            or official_candidate
+        ) and (not noise or policy_contract.protected or official_candidate)
         r['KeywordMatches'] = '; '.join(hits)
         r['StrongRuleMatches'] = '; '.join(strong_hits)
         r['StrongRuleFlag'] = 'Y' if strong_rel else 'N'
         r['OfficialPolicyMatches'] = '; '.join(official_policy_hits)
         r['OfficialPolicyFlag'] = 'Y' if official_policy else 'N'
+        r['ProtectedCustomsPolicyFlag'] = 'Y' if policy_contract.protected else 'N'
+        r['ProtectedCustomsPolicyReason'] = policy_contract.reason
+        r['ProtectedCustomsPolicyTopic'] = policy_contract.topic
+        r['SamsungImpactPath'] = policy_contract.samsung_impact_path if policy_contract.protected else clean(r.get('SamsungImpactPath', ''))
+        r['RecommendedAction'] = policy_contract.recommended_action if policy_contract.protected else clean(r.get('RecommendedAction', ''))
+        r['VerificationNeeded'] = policy_contract.verification_needed if policy_contract.protected else clean(r.get('VerificationNeeded', ''))
         r['TitleKeywordFlag'] = 'Y' if hits else 'N'
         r['AIRelevant'] = 'Y' if ai_rel else 'N'
         r['AIRelevantScore'] = ai_score
@@ -885,11 +948,18 @@ def main():
         r['DocumentIdentity'] = document_identity(r)
         r['SelectionRule'] = (
             'REJECT_NEGATIVE_GUARD' if negative_guard
-            else ('OFFICIAL_TRADE_POLICY' if official_policy
+            else ('PROTECTED_OFFICIAL_CUSTOMS_POLICY' if policy_contract.protected
+                  else ('OFFICIAL_POLICY_CANDIDATE' if official_candidate
+                  else ('OFFICIAL_TRADE_POLICY' if official_policy
                   else ('STRONG_CUSTOMS_RULE' if strong_rel
-                        else ('TITLE_KEYWORD' if hits else ('AI_CUSTOMS_YES' if ai_rel else 'REJECT'))))
+                        else ('TITLE_KEYWORD' if hits else ('AI_CUSTOMS_YES' if ai_rel else 'REJECT'))))))
         )
         r['CheckedAt'] = kst_now().strftime('%Y-%m-%d %H:%M:%S')
+        r['OriginalDateStatus'] = (
+            'VERIFIED_LEGAL_DATE'
+            if clean(r.get('date_confidence', '')).upper() == 'LEGAL_DATE'
+            else ('UNVERIFIED' if pd.isna(r.get('Date')) else 'SOURCE_PUBLISHED_DATE')
+        )
         mapping_type, mapping_status, entity_direct = regulation_mapping_type(r, title)
         r['RegulationMappingType'] = mapping_type
         r['MappingStatus'] = mapping_status
@@ -937,6 +1007,32 @@ def main():
         sel = same_day_dedup(sel)
         report_day = kst_now().date()
         old_urls, old_event_keys, old_fingerprints = historical_keys(report_day, clean_old)
+        # STEP3 markers prove only that a row was emitted, not that STEP4
+        # analysed it.  Exactly-once completion is therefore anchored to the
+        # STEP4 cumulative output.  This also recovers rows from an interrupted
+        # run where ProtectedBackfillFlag was written before STEP4 finished.
+        if AI_CUMULATIVE_FILE.exists():
+            try:
+                analysed_old_raw = pd.read_excel(AI_CUMULATIVE_FILE).dropna(how='all')
+            except Exception:
+                analysed_old_raw = pd.DataFrame()
+        else:
+            analysed_old_raw = pd.DataFrame()
+        analysed_candidate_keys = set()
+        if not analysed_old_raw.empty and 'CandidateAccountingKey' in analysed_old_raw.columns:
+            analysed_candidate_keys = {
+                clean(value) for value in analysed_old_raw['CandidateAccountingKey'] if clean(value)
+            }
+        protected_old_std = standardize(analysed_old_raw) if not analysed_old_raw.empty else pd.DataFrame()
+        protected_old_urls = {
+            norm_url(x) for x in protected_old_std.get('URL', pd.Series(dtype=str)) if norm_url(x)
+        }
+        protected_old_events = {
+            regulation_event_key(r) for _, r in protected_old_std.iterrows() if regulation_event_key(r)
+        } if not protected_old_std.empty else set()
+        protected_old_fingerprints = {
+            legal_fingerprint(r) for _, r in protected_old_std.iterrows() if legal_fingerprint(r)
+        } if not protected_old_std.empty else set()
         sel['EventType'] = sel['Headline'].apply(regulation_event_type)
         sel['EventKey'] = sel.apply(regulation_event_key, axis=1)
         sel['HistoricalDuplicateReason'] = sel.apply(
@@ -951,7 +1047,39 @@ def main():
         sel['HistoricalDuplicate'] = sel['HistoricalDuplicateReason'].apply(
             lambda x: 'Y' if clean(x) else 'N'
         )
-        today = sel[sel['HistoricalDuplicate'].eq('N')].copy()
+        def needs_protected_backfill(r):
+            protected_or_candidate = (
+                classify_official_customs_policy(r).protected
+                or clean(r.get('OfficialPolicyCandidateFlag')).upper() == 'Y'
+            )
+            if not protected_or_candidate:
+                return False
+            url_key = norm_url(r.get('URL',''))
+            event_key = regulation_event_key(r)
+            fingerprint = legal_fingerprint(r)
+            candidate_key = clean(r.get('CandidateAccountingKey'))
+            if candidate_key:
+                # Once immutable keys exist, no fuzzy URL/title/event match may
+                # substitute for proof that this exact candidate reached STEP4.
+                already_protected = candidate_key in analysed_candidate_keys
+            else:
+                already_protected = (
+                    (url_key and url_key in protected_old_urls)
+                    or (event_key and event_key in protected_old_events)
+                    or (fingerprint and fingerprint in protected_old_fingerprints)
+                )
+            return not already_protected
+        sel['ProtectedBackfillFlag'] = sel.apply(
+            lambda r: 'Y' if needs_protected_backfill(r) else 'N', axis=1
+        )
+        today = sel[
+            sel['HistoricalDuplicate'].eq('N') | sel['ProtectedBackfillFlag'].eq('Y')
+        ].copy()
+        backfill_mask = today['ProtectedBackfillFlag'].eq('Y') & today['HistoricalDuplicate'].eq('Y')
+        today.loc[backfill_mask, 'HistoricalDuplicateReason'] = (
+            today.loc[backfill_mask, 'HistoricalDuplicateReason'].fillna('').astype(str)
+            + ';PROTECTED_POLICY_ANALYSIS_BACKFILL'
+        ).str.strip(';')
     else:
         today = sel.copy()
 
@@ -964,8 +1092,20 @@ def main():
         today['original_url'] = today['URL']
         today['article_body'] = ''
         today['article_extract_status'] = 'PENDING_STEP4_RECHECK'
+        # This workbook contains only identities not present in cumulative
+        # history.  Record the first detection separately from the legal
+        # publication/effective date so STEP4 does not discard a late-found
+        # official policy as an old item.
+        detected_at = kst_now().strftime('%Y-%m-%d %H:%M:%S')
+        if 'FirstDetectedAt' not in today.columns:
+            today['FirstDetectedAt'] = detected_at
+        else:
+            blank_detected = today['FirstDetectedAt'].fillna('').astype(str).str.strip().eq('')
+            today.loc[blank_detected, 'FirstDetectedAt'] = detected_at
 
     old_raw = clean_old.copy()
+    old_raw['_current_rank'] = 0
+    today['_current_rank'] = 1
     combined = pd.concat([old_raw, today], ignore_index=True, sort=False)
     if not combined.empty:
         std = standardize(combined)
@@ -975,9 +1115,11 @@ def main():
         # Prefer event identity over URL: the same event reposted by another
         # official site is one cumulative record; a new date/event survives.
         combined['_date_sort'] = pd.to_datetime(std['Date'], errors='coerce').values
-        combined = combined.sort_values('_date_sort', ascending=False, kind='stable')
+        combined = combined.sort_values(
+            ['_date_sort', '_current_rank'], ascending=[False, False], kind='stable'
+        )
         combined = combined.drop_duplicates('_event_key', keep='first')
-        combined = combined.drop(columns=['_url_key','_event_key','_date_sort'], errors='ignore')
+        combined = combined.drop(columns=['_url_key','_event_key','_date_sort','_current_rank'], errors='ignore')
 
     # A day with zero new regulations is a valid business result.  Preserve
     # the workbook schema so the pipeline can distinguish ZERO_NEW from a
@@ -988,6 +1130,10 @@ def main():
         'EventType', 'EventKey', 'HistoricalDuplicateReason',
         'HistoricalDuplicate', 'original_url', 'article_body',
         'article_extract_status',
+        'FirstDetectedAt',
+        'ProtectedBackfillFlag',
+        'OfficialPolicyCandidateFlag',
+        'CandidateAccountingKey',
     ]:
         if c not in base_schema:
             base_schema.append(c)
@@ -1011,7 +1157,7 @@ def main():
         safe_write(cumulative_removed_path, cumulative_removed)
 
     print(f'[STEP3-1] raw={len(raw)} selected={len(sel)} new={len(today)} excluded={len(exc)} cumulative={len(combined)}')
-    print('GTI v6.2 STEP3-1 KST-ZERO-ROW-SAFE IDENTITY DONE')
+    print('GTI v6.4.4 STEP3-1 EXACT-STEP4-CANDIDATE-KEY DONE')
 
 if __name__ == '__main__':
     main()

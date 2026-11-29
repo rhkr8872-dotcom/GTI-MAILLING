@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import json
 import os
 import queue
 import shutil
@@ -61,6 +62,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+
+from gti_report_window import report_window
+from gti_resume_guard import atomic_json, process_lock
 
 
 BASE_DIR = Path(os.getenv("GTI_BASE_DIR", r"C:\Temp"))
@@ -76,6 +80,9 @@ ARCHIVE_DIR = BASE_DIR / "archive"
 LOG_FILE = LOG_DIR / "gti_pipeline_v43_split.log"
 
 MAIL_OUTPUT_DIR = BASE_DIR / "12345" / "c_type_outputs"
+PIPELINE_STATUS_FILE = BASE_DIR / "gti_pipeline_status.json"
+PIPELINE_LOCK_FILE = LOG_DIR / "gti_pipeline_single_instance.lock"
+RUN_STATE_DIR = LOG_DIR / "report_window_state"
 
 
 PIPELINE_ENV_DEFAULTS = {
@@ -133,7 +140,9 @@ REGULATION_STEPS = [
         name="REG_1_CRAWL",
         script="1.site_crawler.py",
         expected_outputs=("1-1.regulation_raw.xlsx",),
-        timeout_sec=1800,
+        # STEP1 scans many official sites; allow one hour while each
+        # individual site keeps its own short network timeout.
+        timeout_sec=3600,
     ),
     Step(
         name="REG_3_1_SELECT",
@@ -284,6 +293,71 @@ def ensure_dirs() -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
     MAIL_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    RUN_STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def env_truthy(name: str, default: str = "N") -> bool:
+    return os.getenv(name, default).strip().lower() in {
+        "1", "true", "yes", "y", "on",
+    }
+
+
+def report_window_identity() -> tuple[str, str, str]:
+    """Return a stable KST identity for the last completed 05:00 window."""
+    start, end = report_window()
+    start_text = start.strftime("%Y-%m-%dT%H:%M:%S%z")
+    end_text = end.strftime("%Y-%m-%dT%H:%M:%S%z")
+    return end.strftime("%Y%m%d_0500_KST"), start_text, end_text
+
+
+def production_full_run(args: argparse.Namespace) -> bool:
+    """Only a complete, email-enabled daily run owns the completion marker."""
+    return not any([
+        args.dry_run,
+        args.skip_mail,
+        args.regulation_only,
+        args.news_only,
+        not env_truthy("GTI_SEND_EMAIL", "Y"),
+    ])
+
+
+def completion_marker_path(window_id: str) -> Path:
+    return RUN_STATE_DIR / f"completed_{window_id}.json"
+
+
+def completion_marker_valid(path: Path, window_id: str) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return bool(
+        isinstance(payload, dict)
+        and payload.get("status") == "COMPLETE"
+        and payload.get("window_id") == window_id
+        and payload.get("mail_status") == "OK"
+        and payload.get("regulation_status") == "OK"
+        and payload.get("news_status") == "OK"
+    )
+
+
+def write_completion_marker(
+    path: Path,
+    window_id: str,
+    window_start: str,
+    window_end: str,
+) -> None:
+    atomic_json(path, {
+        "schema": 1,
+        "status": "COMPLETE",
+        "window_id": window_id,
+        "window_start": window_start,
+        "window_end": window_end,
+        "regulation_status": "OK",
+        "news_status": "OK",
+        "mail_status": "OK",
+        "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "engine": "GTI PIPELINE v45 / FINAL-95-IDEMPOTENCY",
+    })
 
 
 def apply_env_defaults() -> None:
@@ -593,9 +667,11 @@ def run_news_branch(
         purge_news_raw_before_collectors()
 
     collector_ok = 0
+    collector_statuses = {}
 
     for step in NEWS_COLLECTOR_STEPS:
         status = run_step(step, python_exe, dry_run)
+        collector_statuses[step.name] = status
         results.append((step.name, step.script, status))
 
         if status in {"OK", "DRY_RUN"}:
@@ -611,6 +687,11 @@ def run_news_branch(
 
     if collector_ok == 0:
         log("NEWS BRANCH STOP : no collector available")
+        if not dry_run:
+            PIPELINE_STATUS_FILE.write_text(json.dumps({
+                "checked_at": now(), "news_branch": "FAIL",
+                "news_warning_count": 3, "collectors": collector_statuses,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
         return False
 
     for step in NEWS_POST_STEPS:
@@ -619,8 +700,24 @@ def run_news_branch(
 
         if status == "FAILED":
             log(f"NEWS BRANCH STOP : {step.name}")
+            if not dry_run:
+                PIPELINE_STATUS_FILE.write_text(json.dumps({
+                    "checked_at": now(), "news_branch": "FAIL",
+                    "news_warning_count": max(1, 3 - collector_ok),
+                    "collectors": collector_statuses, "failed_step": step.name,
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
             return False
 
+    if not dry_run:
+        missing_count = max(0, len(NEWS_COLLECTOR_STEPS) - collector_ok)
+        PIPELINE_STATUS_FILE.write_text(json.dumps({
+            "checked_at": now(),
+            "news_branch": "OK" if missing_count == 0 else "WARNING",
+            "news_warning_count": missing_count,
+            "collectors": collector_statuses,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        if missing_count:
+            log(f"NEWS BRANCH WARNING : {missing_count}/3 collector input missing; final report must disclose this")
     log("NEWS BRANCH COMPLETE")
     return True
 
@@ -678,6 +775,7 @@ def mail_step_for_current_branches(regulation_ok: bool, news_ok: bool) -> Step:
             "--regulation-input", str(regulation_input),
             "--news-input", str(news_input),
             "--output-dir", str(MAIL_OUTPUT_DIR),
+            *(("--no-email",) if os.getenv("GTI_SEND_EMAIL", "true").strip().lower() not in {"true", "1", "yes", "y", "on"} else ()),
         ),
         timeout_sec=MAIL_STEP.timeout_sec,
     )
@@ -700,8 +798,15 @@ def run_mail(
         results.append((MAIL_STEP.name, MAIL_STEP.script, "DRY_RUN"))
         return True
 
-    if not regulation_ok and not news_ok:
-        log("MAIL BLOCKED : neither branch produced a valid current-run AI output")
+    # Executive mail is fail-closed.  A one-branch report can make a failed
+    # collector/AI branch look like a legitimate zero-count result.
+    if not regulation_ok or not news_ok:
+        missing = []
+        if not regulation_ok:
+            missing.append("REGULATION")
+        if not news_ok:
+            missing.append("NEWS")
+        log("MAIL BLOCKED : current-run branch incomplete / " + ",".join(missing))
         results.append((MAIL_STEP.name, MAIL_STEP.script, "SKIPPED"))
         return False
 
@@ -745,15 +850,40 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--regulation-only", action="store_true")
     p.add_argument("--news-only", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--force-rerun",
+        action="store_true",
+        help="Allow an intentional second production run for the same KST report window.",
+    )
     return p.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-
+def run_pipeline(args: argparse.Namespace) -> int:
     ensure_dirs()
     apply_env_defaults()
     enable_windows_sleep_guard()
+
+    window_id, window_start, window_end = report_window_identity()
+    marker_path = completion_marker_path(window_id)
+    marker_guard_enabled = production_full_run(args)
+
+    log(f"REPORT WINDOW : {window_start} <= published < {window_end}")
+    log(f"REPORT WINDOW ID : {window_id}")
+
+    if (
+        marker_guard_enabled
+        and not args.force_rerun
+        and not env_truthy("GTI_FORCE_RERUN", "N")
+        and completion_marker_valid(marker_path, window_id)
+    ):
+        log(
+            "GTI PIPELINE SAME-WINDOW BLOCKED : completed production run exists / "
+            + str(marker_path)
+        )
+        # An already completed report window is an intentional no-op, not a
+        # scheduler failure.  Exit successfully so Task Scheduler does not
+        # retry and create another sequential duplicate.
+        return 0
 
     run_started_at = time.time()
     python_exe = get_python()
@@ -812,6 +942,14 @@ def main() -> int:
         and (args.news_only or news_ok)
         and mail_ok
     ):
+        if marker_guard_enabled:
+            write_completion_marker(
+                marker_path,
+                window_id,
+                window_start,
+                window_end,
+            )
+            log(f"REPORT WINDOW COMPLETE MARKER : {marker_path}")
         log("GTI PIPELINE v45 FINISHED")
         return 0
 
@@ -820,6 +958,19 @@ def main() -> int:
     else:
         log("GTI PIPELINE v45 FINISHED WITH ERROR")
     return 1
+
+
+def main() -> int:
+    args = parse_args()
+    ensure_dirs()
+    try:
+        with process_lock(PIPELINE_LOCK_FILE):
+            return run_pipeline(args)
+    except RuntimeError as exc:
+        if str(exc).startswith("GTI_ALREADY_RUNNING:"):
+            log("GTI PIPELINE DUPLICATE BLOCKED : another pipeline is already running")
+            return 10
+        raise
 
 
 if __name__ == "__main__":

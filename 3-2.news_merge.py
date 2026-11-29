@@ -1424,10 +1424,34 @@ def remove_old_data(df: pd.DataFrame, recent_hours: int) -> pd.DataFrame:
 
     recent, normalized_dates, window_start, window_end = previous_kst_day_mask(result["FilterDate"])
     result["FilterDate"] = normalized_dates
+
+    # gti_report_window may return KST-normalized wall-clock values as a
+    # tz-naive Series while the window boundaries remain tz-aware.  Pandas
+    # deliberately rejects comparisons between those two representations.
+    # Align only the diagnostic boundaries to the representation returned for
+    # FilterDate; the authoritative inclusion mask above is left unchanged.
+    filter_tz = getattr(result["FilterDate"].dt, "tz", None)
+    window_start_ts = pd.Timestamp(window_start)
+    window_end_ts = pd.Timestamp(window_end)
+    if filter_tz is None:
+        if window_start_ts.tzinfo is not None:
+            window_start_for_count = window_start_ts.tz_localize(None)
+            window_end_for_count = window_end_ts.tz_localize(None)
+        else:
+            window_start_for_count = window_start_ts
+            window_end_for_count = window_end_ts
+    else:
+        if window_start_ts.tzinfo is None:
+            window_start_for_count = window_start_ts.tz_localize(filter_tz)
+            window_end_for_count = window_end_ts.tz_localize(filter_tz)
+        else:
+            window_start_for_count = window_start_ts.tz_convert(filter_tz)
+            window_end_for_count = window_end_ts.tz_convert(filter_tz)
+
     valid_date = result["FilterDate"].notna()
-    old_count = int((valid_date & (result["FilterDate"] < window_start)).sum())
+    old_count = int((valid_date & (result["FilterDate"] < window_start_for_count)).sum())
     no_date_count = int((~valid_date).sum())
-    future_count = int((valid_date & (result["FilterDate"] >= window_end)).sum())
+    future_count = int((valid_date & (result["FilterDate"] >= window_end_for_count)).sum())
 
     result = result[recent].reset_index(drop=True)
 

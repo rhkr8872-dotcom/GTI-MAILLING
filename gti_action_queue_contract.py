@@ -14,7 +14,7 @@ from typing import Iterable
 import pandas as pd
 
 
-VERSION = "2026.09.14-action-queue-1"
+VERSION = "2026.09.16-action-queue-5"
 
 ADMIN_PATTERNS = (
     r"채용|채용공고|기간제|인사발령|인사 공고|입찰공고|용역공고|구매공고|"
@@ -72,6 +72,53 @@ def official_evidence(row: pd.Series) -> bool:
     )
 
 
+def regulation_business_scope(row: pd.Series) -> bool:
+    """True only for Samsung products or enterprise-wide customs operations."""
+    # Scope must be proven by the legal title or source-native body/evidence.
+    # AI summaries and taxonomy fields frequently contain boilerplate such as
+    # "HS/세율은 원문에서 확인되지 않음" and must not create a false match.
+    title = _s(row.get("Headline")).lower()
+    source_text = " ".join(_s(row.get(c)) for c in (
+        "Headline", "ArticleBody", "article_body", "Evidence", "Official Evidence",
+        "Change Type",
+    )).lower()
+    hard_out_of_scope = bool(re.search(
+        r"식품산업|농림|축산|소고기|출입국관리|항공보안|제주특별자치|"
+        r"의료기기법|외국환거래규정",
+        title, re.I,
+    ))
+    if hard_out_of_scope:
+        return False
+    samsung_product = bool(re.search(
+        r"삼성전자|samsung electronics|반도체|semiconductor|디스플레이|display|"
+        r"스마트폰|휴대전화|mobile phone|통신장비|telecommunication|tv|텔레비전|"
+        r"가전|전자부품|배터리|battery|전자제품|electronic",
+        source_text, re.I,
+    ))
+    enterprise_customs = bool(re.search(
+        r"관세법|관세율|할당관세|품목분류|hs(?:\s*code)?|원산지|관세평가|과세가격|"
+        r"수입신고|수출신고|통관절차|관세납부|환급|보세창고|보세구역|특허보세|"
+        r"자유무역지역|fta|aeo|customs valuation|customs clearance|customs warehouse|"
+        r"tariff classification|rules? of origin|duty drawback",
+        source_text, re.I,
+    ))
+    return samsung_product or enterprise_customs
+
+
+def regulation_evidence_complete(row: pd.Series) -> bool:
+    """Reject title-only/listing-only records even when Body Verified was set."""
+    if not official_evidence(row):
+        return False
+    text = _native_text(row)
+    missing = bool(re.search(
+        r"원문(?:의)? 본문(?:이)? (?:확보되지|미확인)|원문에서 (?:확인되지|명확히 확인되지)|"
+        r"구체적인 (?:개정 )?내용.{0,30}(?:확인되지|누락)|추가적인 (?:정보 )?확인 필요|"
+        r"공식 원문.{0,20}확인 후 확정|title-only|body not (?:found|verified)",
+        text, re.I,
+    ))
+    return not missing
+
+
 def samsung_transaction_mapped(row: pd.Series) -> bool:
     entity = _first(row, ("MappedEntity", "SamsungEntity", "Affected Subsidiary"))
     product = _first(row, ("MappedProduct", "Product", "affected_products"))
@@ -111,20 +158,46 @@ def apply_action_queue_contract(frame: pd.DataFrame) -> pd.DataFrame:
 
     for idx, row in out.iterrows():
         event_type = classify_event(row)
+        content_type = _s(row.get("Content Type")).lower()
+        upstream_layer = _s(row.get("ReportLayer")).upper()
         evidence_ok = official_evidence(row)
+        if content_type == "regulation":
+            evidence_ok = regulation_evidence_complete(row)
         transaction_ok = samsung_transaction_mapped(row)
-        delta_ok = _flag(row, ("PolicyDeltaFlag",)) or _s(row.get("Content Type")).lower() == "regulation"
+        delta_ok = _flag(row, ("PolicyDeltaFlag",))
+        if content_type == "regulation" and "PolicyDeltaFlag" not in row.index:
+            delta_ok = bool(re.search(
+                r"제정|개정|일부개정|전부개정|폐지|시행|공포|발효|입법예고|행정예고|"
+                r"고시|법률안|amend|effective|promulgat|propos|draft",
+                _native_text(row), re.I,
+            ))
         proposed = _s(row.get("Policy Stage")).upper() == "PROPOSED_OR_MONITORING" or bool(re.search(PROPOSAL_PATTERNS, _native_text(row), re.I))
         action = required_action(row, event_type)
 
         out.at[idx, "EventType"] = event_type
         out.at[idx, "OfficialDocumentVerified"] = "Y" if evidence_ok else "N"
+        out.at[idx, "EvidenceGateFlag"] = "Y" if evidence_ok else "N"
         out.at[idx, "SamsungTransactionMapped"] = "Y" if transaction_ok else "N"
         out.at[idx, "RequiredActionDefined"] = "Y" if action else "N"
         out.at[idx, "ActionQueueEligible"] = "N"
         # Never trust a legacy/direct flag from an upstream scoring model.
         # This contract is the sole authority for final direct confirmation.
         out.at[idx, "DirectConfirmedFlag"] = "N"
+
+        if content_type == "regulation":
+            in_scope = regulation_business_scope(row)
+            out.at[idx, "SamsungBusinessScopeFlag"] = "Y" if in_scope else "N"
+            out.at[idx, "PolicyDeltaFlag"] = "Y" if delta_ok else "N"
+        else:
+            in_scope = True
+
+        if content_type == "regulation" and not in_scope:
+            out.at[idx, "DecisionStatus"] = "Excluded"
+            out.at[idx, "ReportLayer"] = "EXCLUDED"
+            out.at[idx, "PriorityEligible"] = "N"
+            out.at[idx, "ContractReason"] = "삼성전자 제품·법인·거래 또는 전사 공통 관세·통관제도와 연결되지 않은 법규"
+            out.at[idx, "Action Plan"] = ""
+            continue
 
         if event_type == "ADMINISTRATIVE_NOTICE":
             out.at[idx, "DecisionStatus"] = "Excluded"
@@ -145,6 +218,49 @@ def apply_action_queue_contract(frame: pd.DataFrame) -> pd.DataFrame:
                 out.at[idx, "PriorityEligible"] = "Y"
             else:
                 out.at[idx, "PriorityEligible"] = "N"
+            continue
+
+        # Fail closed for NEWS. Policy Radar requires BOTH a current policy
+        # delta and official evidence. Never let an upstream/stale layer value
+        # resurrect a row that fails either gate.
+        if content_type == "news" and (not delta_ok or not evidence_ok):
+            out.at[idx, "ReportLayer"] = "REFERENCE"
+            out.at[idx, "PriorityEligible"] = "N"
+            out.at[idx, "ActionQueueEligible"] = "N"
+            if not delta_ok:
+                out.at[idx, "DecisionStatus"] = "Global Context"
+                out.at[idx, "ContractReason"] = "현재 발생한 신규 정책변화가 확인되지 않아 Global Context로 관리"
+            elif not evidence_ok:
+                out.at[idx, "DecisionStatus"] = "Verification Pending"
+                out.at[idx, "ContractReason"] = "신규 정책 신호는 있으나 공식 문서 원문이 확인되지 않아 Global Context로 관리"
+            else:  # defensive only; the branch condition requires a failed gate
+                out.at[idx, "DecisionStatus"] = "Global Context"
+                out.at[idx, "ContractReason"] = "정책·공식근거 게이트 미통과로 Global Context 관리"
+            continue
+
+        # Preserve an explicit upstream downgrade even when legacy columns
+        # happen to look positive. Upstream REFERENCE is never promotable in
+        # the mail layer.
+        if content_type == "news" and upstream_layer == "REFERENCE":
+            out.at[idx, "ReportLayer"] = "REFERENCE"
+            out.at[idx, "DecisionStatus"] = "Global Context"
+            out.at[idx, "PriorityEligible"] = "N"
+            out.at[idx, "ActionQueueEligible"] = "N"
+            out.at[idx, "ContractReason"] = _s(row.get("ContractReason")) or "STEP4 Global Context 판정을 유지"
+            continue
+
+        # Regulations also fail closed. A title/listing hit is not sufficient
+        # evidence of the actual legal delta.
+        if content_type == "regulation" and (not delta_ok or not evidence_ok):
+            out.at[idx, "ReportLayer"] = "REFERENCE"
+            out.at[idx, "PriorityEligible"] = "N"
+            out.at[idx, "ActionQueueEligible"] = "N"
+            if not delta_ok:
+                out.at[idx, "DecisionStatus"] = "Global Context"
+                out.at[idx, "ContractReason"] = "법규의 신규 제정·개정·시행 변화가 확인되지 않아 Global Context로 관리"
+            else:
+                out.at[idx, "DecisionStatus"] = "Verification Pending"
+                out.at[idx, "ContractReason"] = "공식 게시물은 확인됐으나 구체 개정조문·적용범위 원문이 확인되지 않아 Global Context로 관리"
             continue
 
         if not delta_ok:
