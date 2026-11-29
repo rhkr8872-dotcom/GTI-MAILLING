@@ -51,3 +51,8 @@ UPLOADING·미수신·검증불일치는 정상 보고서 발송 조건이 아�
 PC 생산자와 GitHub 생산자가 동시에 보이면 임의로 혼합하지 않습니다.
 
 참조: https://developers.google.com/workspace/drive/api/quickstart/python
+
+## 최신 PC 운영본 반영 (2026-11-29)
+첨부 GTI_Current_Code_20261129_231532.zip의 22개 파일로 실행 코드·모듈·설정을 갱신했습니다.
+Excel 설정 sites.xlsx·keyword.xlsx·gti_master.xlsx는 공개 저장소 대신 GTI_Automation 폴더의 GTI_Config_ 이름 원본을 읽습니다. gti_drive_config.py가 폴더·MIME·크기·MD5·필수 헤더를 검증하고 러너 C:\Temp에 저장합니다. API 인증정보는 기존 GTI_DRIVE_AUTH_JSON Secret을 사용합니다. 추가 Secret은 필요 없습니다.
+기존 PC 원본은 변경하지 않았습니다. Drive 설정 원본은 재실행 시 직접 수정하지 않고 다운로드 사본으로 수집합니다.

@@ -19,6 +19,10 @@ def load_pipeline(base):
 def main():
     os.environ['GTI_SEND_EMAIL'] = 'false'
     base = Path(os.environ.get('GTI_BASE_DIR', r'C:\Temp'))
+    from gti_drive_upload import make_service
+    from gti_drive_config import fetch_configs
+    service = make_service()
+    fetch_configs(base, service)
     pipeline = load_pipeline(base)
     # Keep collection, regulation AI and merge behavior; skip news AI + Step5.
     pipeline.NEWS_POST_STEPS = [s for s in pipeline.NEWS_POST_STEPS if s.name != 'NEWS_4_2_AI']
@@ -30,7 +34,7 @@ def main():
     if rc:
         return rc
     from gti_drive_upload import publish
-    publish(base, started)
+    publish(base, started, service=service)
     return 0
 
 

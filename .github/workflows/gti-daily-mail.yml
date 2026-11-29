@@ -116,8 +116,8 @@ jobs:
             "C:\temp\3-1.regulation_merge.py",
             "C:\temp\3-2.news_merge.py",
             "C:\temp\4-1.regulation_ai_analysis.py",
-            "C:\temp\4-2.news_ai_analysis.py",
-            "C:\temp\5.GTI_Mail_Engine.py",
+            "C:\temp\gti_drive_config.py",
+            "C:\temp\gti_drive_upload.py",
             "C:\temp\7.run_gti_pipeline.py",
             "C:\temp\gti_report_window.py",
             "C:\temp\gti_quality_contract.py"
@@ -152,6 +152,13 @@ jobs:
           Write-Host "===== Restored archive ====="
           Get-ChildItem -Path "C:\temp\archive" -Recurse -File -ErrorAction SilentlyContinue |
             Select-Object FullName, Length, LastWriteTime
+
+      - name: Verify handoff guards
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p "test_drive_handoff.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_private_config.py" -v
 
       - name: Run GTI pipeline
         id: run-gti-pipeline
@@ -214,3 +221,4 @@ jobs:
           path: outputs
           if-no-files-found: warn
           retention-days: 30
+

@@ -11,6 +11,16 @@ XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MARKER = 'gti_github_input_ready.json'
 
 
+def make_service():
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    info = json.loads(os.environ['GTI_DRIVE_AUTH_JSON'])
+    credentials = Credentials.from_authorized_user_info(info)
+    credentials.refresh(Request())
+    return build('drive', 'v3', credentials=credentials, cache_discovery=False)
+
+
 def validate_pair(base, started):
     import pandas as pd
     result = []
@@ -65,13 +75,7 @@ def publish(base, started, service=None):
     if not folder.isalnum() and not all(c.isalnum() or c in '_-' for c in folder):
         raise RuntimeError('INVALID_FOLDER_ID')
     if service is None:
-        from google.oauth2.credentials import Credentials
-        from google.auth.transport.requests import Request
-        from googleapiclient.discovery import build
-        info = json.loads(os.environ['GTI_DRIVE_AUTH_JSON'])
-        credentials = Credentials.from_authorized_user_info(info)
-        credentials.refresh(Request())
-        service = build('drive', 'v3', credentials=credentials, cache_discovery=False)
+        service = make_service()
     batch = os.environ.get('GITHUB_RUN_ID', datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
     attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '1')
     if not batch.isalnum() or not attempt.isdigit():
