@@ -1,4 +1,4 @@
-﻿# =========================================================
+# =========================================================
 # GTI STEP2-3 - RSS NEWS RAW MASTER VERSION v3.3
 # Purpose
 # - Read RSS feeds from C:/Temp/gti_master.xlsx first, then sites.xlsx fallback

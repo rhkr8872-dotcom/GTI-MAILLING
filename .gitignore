@@ -1,0 +1,8 @@
+gti_drive_auth_private*.json
+credentials.json
+client_secret*.json
+__pycache__/
+1.sites.txt
+2.news.txt
+3.analsys.txt
+3-1.merge_news.txt

@@ -1,4 +1,4 @@
-name: GTI Daily Mail
+name: GTI Inputs to Drive
 on:
   schedule:
     # KST 05:17 예약
@@ -7,12 +7,6 @@ on:
       timezone: "Asia/Seoul"
 
   workflow_dispatch:
-    inputs:
-      send_email:
-        description: "실제 메일 발송"
-        required: true
-        default: false
-        type: boolean
 
 concurrency:
   group: gti-daily-mail
@@ -37,12 +31,9 @@ jobs:
       GTI_LOOKBACK_HOURS: "24"
       GTI_MAX_PER_SOURCE: "50"
 
-      GTI_SEND_EMAIL_SECRET: ${{ secrets.GTI_SEND_EMAIL }}
-      GTI_SMTP_HOST: ${{ secrets.GTI_SMTP_HOST }}
-      GTI_SMTP_PORT: ${{ secrets.GTI_SMTP_PORT }}
-      GTI_SMTP_USER: ${{ secrets.GTI_SMTP_USER }}
-      GTI_SMTP_PASS: ${{ secrets.GTI_SMTP_PASS }}
-      GTI_MAIL_TO: ${{ secrets.GTI_MAIL_TO }}
+      GTI_SEND_EMAIL: "false"
+      GTI_DRIVE_FOLDER_ID: "12DkImnGPV87KdKzyMSfZxpWndxStzyoX"
+      GTI_DRIVE_AUTH_JSON: ${{ secrets.GTI_DRIVE_AUTH_JSON }}
 
       NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
       NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
@@ -115,6 +106,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r "$env:GITHUB_WORKSPACE\requirements.txt"
+          python -m pip install google-api-python-client google-auth google-auth-oauthlib
 
       - name: Validate required settings
         shell: pwsh
@@ -124,8 +116,8 @@ jobs:
             "C:\temp\3-1.regulation_merge.py",
             "C:\temp\3-2.news_merge.py",
             "C:\temp\4-1.regulation_ai_analysis.py",
-            "C:\temp\4-2.news_ai_analysis.py",
-            "C:\temp\5.GTI_Mail_Engine.py",
+            "C:\temp\gti_drive_config.py",
+            "C:\temp\gti_drive_upload.py",
             "C:\temp\7.run_gti_pipeline.py",
             "C:\temp\gti_report_window.py",
             "C:\temp\gti_quality_contract.py"
@@ -140,7 +132,8 @@ jobs:
           $requiredSecrets = @(
             "NAVER_CLIENT_ID",
             "NAVER_CLIENT_SECRET",
-            "GEMINI_API_KEY"
+            "GEMINI_API_KEY",
+            "GTI_DRIVE_AUTH_JSON"
           )
           $missingSecrets = $requiredSecrets | Where-Object {
             [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
@@ -148,18 +141,6 @@ jobs:
           if ($missingSecrets) {
             throw "Missing required GitHub secret(s): $($missingSecrets -join ', ')"
           }
-
-      - name: Set mail mode
-        shell: pwsh
-        run: |
-          $secretEnabled = "$env:GTI_SEND_EMAIL_SECRET" -match '^(?i:true|1|yes|y|on)$'
-          $manualApproved = "${{ github.event.inputs.send_email }}" -eq "true"
-          $scheduledRun = "${{ github.event_name }}" -eq "schedule"
-          $sendMail = $secretEnabled -and ($scheduledRun -or $manualApproved)
-
-          "GTI_SEND_EMAIL=$($sendMail.ToString().ToLowerInvariant())" |
-            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "GTI email enabled: $sendMail"
 
       - name: Show execution inputs
         shell: pwsh
@@ -172,12 +153,19 @@ jobs:
           Get-ChildItem -Path "C:\temp\archive" -Recurse -File -ErrorAction SilentlyContinue |
             Select-Object FullName, Length, LastWriteTime
 
+      - name: Verify handoff guards
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p "test_drive_handoff.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_private_config.py" -v
+
       - name: Run GTI pipeline
         id: run-gti-pipeline
         shell: pwsh
         run: |
           $logPath = Join-Path $env:GITHUB_WORKSPACE "outputs\pipeline_console.log"
-          & python "C:\temp\7.run_gti_pipeline.py" 2>&1 |
+          & python "C:\temp\gti_github_handoff.py" 2>&1 |
             Tee-Object -FilePath $logPath
           $pipelineExitCode = $LASTEXITCODE
 
@@ -233,3 +221,4 @@ jobs:
           path: outputs
           if-no-files-found: warn
           retention-days: 30
+

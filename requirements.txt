@@ -6,6 +6,11 @@ beautifulsoup4
 lxml
 feedparser
 python-dateutil
-scikit-learn
 google-genai
-pydantic
+google-api-python-client
+google-auth
+google-auth-oauthlib
+readability-lxml
+pypdf
+trafilatura
+selenium
