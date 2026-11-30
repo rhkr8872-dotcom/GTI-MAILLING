@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import ssl
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -11,7 +13,50 @@ XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 MARKER = 'gti_github_input_ready.json'
 
 
+class ReconnectingService:
+    """Retry reads and idempotent updates; never blindly replay creates."""
+    def __init__(self, factory, attempts=3, sleep=time.sleep):
+        self.factory, self.attempts, self.sleep = factory, attempts, sleep
+        self.service = factory()
+
+    def close(self):
+        try:
+            self.service.close()
+        except Exception:
+            pass
+
+    def files(self):
+        return self
+
+    def __getattr__(self, method):
+        def request(**kwargs):
+            owner = self
+            class Request:
+                def execute(self):
+                    for attempt in range(owner.attempts):
+                        try:
+                            media = kwargs.get('media_body')
+                            if media is not None:
+                                media.stream().seek(0)
+                            return getattr(owner.service.files(), method)(**kwargs).execute()
+                        except (ssl.SSLError, ConnectionError, TimeoutError, OSError):
+                            # A create may have committed before the response was lost.
+                            # Fail closed rather than create duplicates or publish READY.
+                            if method == 'create' or attempt + 1 == owner.attempts:
+                                raise
+                            print('DRIVE_TRANSPORT_RETRY:', method, attempt + 1)
+                            owner.close()
+                            owner.sleep(2 ** attempt)
+                            owner.service = owner.factory()
+            return Request()
+        return request
+
+
 def make_service():
+    return ReconnectingService(_make_service)
+
+
+def _make_service():
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
     from googleapiclient.discovery import build

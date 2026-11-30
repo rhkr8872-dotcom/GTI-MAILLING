@@ -34,7 +34,9 @@ def main():
     if rc:
         return rc
     from gti_drive_upload import publish
-    publish(base, started, service=service)
+    # The configuration connection has been idle throughout collection.
+    service.close()
+    publish(base, started)
     return 0
 
 
