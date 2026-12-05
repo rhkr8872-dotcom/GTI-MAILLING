@@ -1,9 +1,9 @@
 name: GTI Inputs to Drive
 on:
   schedule:
-    # KST 05:01 예약
+    # KST 05:11 예약
     # GitHub 지연을 감안하여 오전 8시 이전 완료 목표
-    - cron: "01 5 * * *"
+    - cron: "11 5 * * *"
       timezone: "Asia/Seoul"
 
   workflow_dispatch:
